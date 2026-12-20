@@ -789,7 +789,7 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
       <div class="flex flex-col sm:flex-row gap-2.5 pt-1">
         <button id="btn-wa-modal-send" type="button" class="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-sm flex items-center justify-center gap-2 transition">
           <i data-lucide="send" class="w-4 h-4"></i>
-          <span>Open WhatsApp &amp; Download PDF</span>
+          <span id="wa-modal-send-label">Send PDF on WhatsApp</span>
         </button>
       </div>
     </div>
@@ -1182,8 +1182,33 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
         return lines.join('\n');
       }
 
+      // Opens the WhatsApp modal and prepares the PDF in advance so the Send tap can share it instantly
+      function openWaModal(receipt, preBuiltBlob) {
+        state.activeWaReceipt = receipt;
+        state.waPdfBlob = preBuiltBlob || null;
+        document.getElementById('wa-modal-subtitle').textContent = `Receipt #${receipt.invoice_no} — ${receipt.customer_name}`;
+        document.getElementById('wa-modal-phone').value = receipt.whatsapp_phone || receipt.customer_phone || '';
+        document.getElementById('wa-modal-preview').textContent = buildWhatsAppMessage(receipt);
+        const sendBtn = document.getElementById('btn-wa-modal-send');
+        const label = document.getElementById('wa-modal-send-label');
+        const setReady = (ready) => {
+          sendBtn.disabled = !ready;
+          sendBtn.classList.toggle('opacity-60', !ready);
+          label.textContent = ready ? 'Send PDF on WhatsApp' : 'Preparing PDF...';
+        };
+        document.getElementById('whatsapp-modal').classList.remove('hidden');
+        if (state.waPdfBlob) { setReady(true); return; }
+        setReady(false);
+        generatePdfBlob(receipt).then((blob) => {
+          if (state.activeWaReceipt === receipt) { state.waPdfBlob = blob; setReady(true); }
+        }).catch(() => {
+          // Let the tap fall back to generating/fetching inside sendViaWhatsApp
+          if (state.activeWaReceipt === receipt) setReady(true);
+        });
+      }
+
       // Send via WhatsApp: shares the actual PDF file natively (mobile), else downloads it and opens a pre-filled wa.me chat
-      async function sendViaWhatsApp(receipt, overridePhone) {
+      async function sendViaWhatsApp(receipt, overridePhone, preBuiltBlob) {
         const targetPhone = normalizeWhatsAppNumber(overridePhone || receipt.whatsapp_phone || receipt.customer_phone);
         if (!targetPhone) {
           showToast('Please enter a valid WhatsApp phone number.');
@@ -1191,11 +1216,14 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
         }
 
         const filename = makePdfFilename(receipt);
-        let pdfBlob = null;
-        try {
-          pdfBlob = await generatePdfBlob(receipt);
-        } catch {
-          // Fall back to the saved cloud copy below
+        // A pre-built blob keeps navigator.share() inside the user's tap (browsers block it after slow async work)
+        let pdfBlob = preBuiltBlob || null;
+        if (!pdfBlob) {
+          try {
+            pdfBlob = await generatePdfBlob(receipt);
+          } catch {
+            // Fall back to the saved cloud copy below
+          }
         }
         if (!pdfBlob && receipt.pdf_url) {
           try {
@@ -1216,20 +1244,25 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
         // 1) Native file sharing (Android / iPhone): user picks WhatsApp and sends the actual PDF
         if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
           try {
+            // WhatsApp often ignores the text when a file is shared, so also copy it for pasting as the caption
+            copyText(message).catch(() => {});
             await navigator.share({
               title: `G Music Receipt #${receipt.invoice_no}`,
               text: message,
               files: [pdfFile]
             });
-            showToast('Shared PDF receipt!');
+            showToast('Shared PDF receipt! Message copied — paste it as the caption if it is missing.');
             return;
           } catch (err) {
             if (err && err.name === 'AbortError') {
               showToast('Share cancelled.');
               return;
             }
+            console.warn('Native share failed:', err);
             // Any other failure: fall through to download + wa.me
           }
+        } else {
+          console.warn('Native file sharing not supported in this browser; using download + wa.me fallback.');
         }
 
         // 2) Fallback (desktop / unsupported): always download the PDF, then open the WhatsApp chat
@@ -1435,7 +1468,9 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
           }
 
           if (openWhatsApp) {
-            await sendViaWhatsApp(savedRecord, savedRecord.whatsapp_phone);
+            // Sharing needs a fresh tap after the slow save/upload, so open the modal with the PDF ready
+            openWaModal(savedRecord, pdfBlob);
+            showToast(`Receipt #${savedRecord.invoice_no} saved. Tap "Send PDF on WhatsApp".`);
           } else {
             showToast(`Receipt #${savedRecord.invoice_no} saved${savedRecord.source === 'cloud' ? ' to Cloud' : ''} & PDF downloaded!`);
           }
@@ -1722,11 +1757,7 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
             triggerBlobDownload(blob, makePdfFilename(receipt));
           }
         } else if (action === 'whatsapp') {
-          state.activeWaReceipt = receipt;
-          document.getElementById('wa-modal-subtitle').textContent = `Receipt #${receipt.invoice_no} — ${receipt.customer_name}`;
-          document.getElementById('wa-modal-phone').value = receipt.whatsapp_phone || receipt.customer_phone || '';
-          document.getElementById('wa-modal-preview').textContent = buildWhatsAppMessage(receipt);
-          document.getElementById('whatsapp-modal').classList.remove('hidden');
+          openWaModal(receipt);
         } else if (action === 'delete') {
           state.pendingDeleteId = receipt.id;
           document.getElementById('delete-modal-desc').textContent = `Delete Receipt #${receipt.invoice_no} (${receipt.customer_name})?`;
@@ -1882,7 +1913,7 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
           if (!state.activeWaReceipt) return;
           const phone = document.getElementById('wa-modal-phone').value.trim();
           document.getElementById('whatsapp-modal').classList.add('hidden');
-          await sendViaWhatsApp(state.activeWaReceipt, phone);
+          await sendViaWhatsApp(state.activeWaReceipt, phone, state.waPdfBlob);
         });
 
         // Supabase connect & copy SQL
