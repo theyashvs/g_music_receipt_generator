@@ -394,7 +394,7 @@
               </label>
               <input id="input-wa-phone" type="tel" placeholder="+91 90500 34397" class="w-full rounded-xl bg-emerald-950/20 border border-emerald-500/25 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-400 transition" />
               <p class="text-[11px] text-zinc-400 mt-1.5 leading-relaxed">
-                Opens WhatsApp to this number with the formatted receipt summary (+ direct Cloud PDF link when Supabase is connected) and downloads/shares the PDF.
+                Shares the receipt PDF as an attachment with a short summary. On desktop, the PDF is downloaded and WhatsApp opens to this number so you can attach it.
               </p>
             </div>
 
@@ -734,8 +734,8 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
             <p class="text-xs text-zinc-400 leading-relaxed">Receipt numbers increment automatically on the server via <code class="text-zinc-200">gmusic_invoice_seq</code> so two team members never create duplicate receipt numbers.</p>
           </div>
           <div class="rounded-xl bg-white/[0.03] border border-white/10 p-3.5">
-            <h4 class="text-xs font-semibold text-emerald-400 mb-1">WhatsApp Cloud PDF Links</h4>
-            <p class="text-xs text-zinc-400 leading-relaxed">Once connected, every PDF is saved in the <code class="text-zinc-200">receipts</code> bucket and its direct download link is automatically added to your WhatsApp message.</p>
+            <h4 class="text-xs font-semibold text-emerald-400 mb-1">Cloud PDF Archive</h4>
+            <p class="text-xs text-zinc-400 leading-relaxed">Once connected, every PDF is saved in the <code class="text-zinc-200">receipts</code> bucket so you can re-download any past receipt from the Saved tab.</p>
           </div>
         </div>
       </div>
@@ -1178,14 +1178,11 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
         if (r.payment_mode === 'UPI' && r.transaction_id) {
           lines.push(`Transaction ID: ${r.transaction_id}`);
         }
-        if (r.pdf_url) {
-          lines.push('', `Download PDF Receipt: ${r.pdf_url}`);
-        }
         lines.push('', `Thank you for choosing G Music Studio!`);
         return lines.join('\n');
       }
 
-      // Send via WhatsApp (mobile native PDF share if available, plus wa.me pre-filled chat + PDF download)
+      // Send via WhatsApp: shares the actual PDF file natively (mobile), else downloads it and opens a pre-filled wa.me chat
       async function sendViaWhatsApp(receipt, overridePhone) {
         const targetPhone = normalizeWhatsAppNumber(overridePhone || receipt.whatsapp_phone || receipt.customer_phone);
         if (!targetPhone) {
@@ -1198,38 +1195,48 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
         try {
           pdfBlob = await generatePdfBlob(receipt);
         } catch {
-          // Continue with text-only fallback if canvas fails
+          // Fall back to the saved cloud copy below
+        }
+        if (!pdfBlob && receipt.pdf_url) {
+          try {
+            const res = await fetch(receipt.pdf_url);
+            if (res.ok) pdfBlob = await res.blob();
+          } catch {
+            // No PDF available
+          }
+        }
+        if (!pdfBlob) {
+          showToast('Could not create the PDF. Please try again.');
+          return;
         }
 
         const message = buildWhatsAppMessage(receipt);
+        const pdfFile = new File([pdfBlob], filename, { type: 'application/pdf' });
 
-        // Try native Web Share API with file on mobile browsers first
-        if (pdfBlob && navigator.canShare) {
+        // 1) Native file sharing (Android / iPhone): user picks WhatsApp and sends the actual PDF
+        if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
           try {
-            const pdfFile = new File([pdfBlob], filename, { type: 'application/pdf' });
-            if (navigator.canShare({ files: [pdfFile] })) {
-              await navigator.share({
-                title: `G Music Receipt #${receipt.invoice_no}`,
-                text: message,
-                files: [pdfFile]
-              });
-              showToast('Shared PDF receipt!');
+            await navigator.share({
+              title: `G Music Receipt #${receipt.invoice_no}`,
+              text: message,
+              files: [pdfFile]
+            });
+            showToast('Shared PDF receipt!');
+            return;
+          } catch (err) {
+            if (err && err.name === 'AbortError') {
+              showToast('Share cancelled.');
               return;
             }
-          } catch {
-            // Fall through to wa.me + PDF download
+            // Any other failure: fall through to download + wa.me
           }
         }
 
-        // Download PDF locally so user can attach if not using cloud URL, then open WhatsApp chat
-        if (pdfBlob && !receipt.pdf_url) {
-          triggerBlobDownload(pdfBlob, filename);
-        }
+        // 2) Fallback (desktop / unsupported): always download the PDF, then open the WhatsApp chat
+        triggerBlobDownload(pdfBlob, filename);
         const waUrl = `https://wa.me/${targetPhone}?text=${encodeURIComponent(message)}`;
         window.open(waUrl, '_blank', 'noopener,noreferrer');
-        showToast(receipt.pdf_url
-          ? 'Opened WhatsApp with Cloud PDF link!'
-          : 'PDF downloaded & WhatsApp chat opened!');
+        showToast('PDF downloaded — attach it in the opened WhatsApp chat!');
       }
 
       // ===================== ONE-TIME CLIENT SETUP (link / code) =====================
