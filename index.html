@@ -3,6 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <link rel="manifest" href="./manifest.json" />
+  <meta name="theme-color" content="#09090c" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <title>G Music Official — Receipt Generator &amp; Cloud Archive</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -11,6 +16,21 @@
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <style>
+    /* Install App button (PWA) */
+    #install-wrap{display:none;position:relative;align-items:center;flex-shrink:0}
+    #install-wrap.show{display:inline-flex}
+    #install-btn{display:inline-flex;align-items:center;gap:6px;color:var(--gold-light);background:rgba(184,155,94,.10);
+      border:1px solid rgba(184,155,94,.55);border-radius:999px 0 0 999px;padding:6px 8px 6px 12px;font-size:12px;font-weight:600;
+      letter-spacing:.02em;cursor:pointer;transition:background .2s}
+    #install-btn:hover{background:rgba(184,155,94,.22)}
+    #install-dismiss{display:inline-flex;align-items:center;justify-content:center;color:var(--gold-muted);background:rgba(184,155,94,.10);
+      border:1px solid rgba(184,155,94,.55);border-left:0;border-radius:0 999px 999px 0;padding:6px 9px 6px 6px;font-size:12px;line-height:1;cursor:pointer}
+    #install-dismiss:hover{color:#fff;background:rgba(184,155,94,.22)}
+    #ios-tip{display:none;position:absolute;top:calc(100% + 10px);right:0;z-index:60;white-space:nowrap;background:#121217;color:#f4f4f5;
+      border:1px solid var(--gold);border-radius:10px;padding:9px 13px;font-size:12px;box-shadow:0 10px 28px rgba(0,0,0,.6)}
+    #ios-tip b{color:var(--gold-light)}
+  </style>
   <style>
     :root {
       --gold: #b89b5e;
@@ -232,11 +252,21 @@
         </button>
       </nav>
 
+      <div class="flex items-center gap-2 shrink-0">
+      <!-- Install App (PWA) -->
+      <div id="install-wrap">
+        <button id="install-btn" type="button" aria-label="Install app">
+          <i data-lucide="download" class="w-3.5 h-3.5"></i><span>Install<span class="hidden sm:inline"> App</span></span>
+        </button>
+        <button id="install-dismiss" type="button" aria-label="Dismiss install button">&#x2715;</button>
+        <div id="ios-tip" role="status">Tap <b>Share</b> &rarr; <b>Add to Home Screen</b></div>
+      </div>
       <!-- Cloud Status Indicator -->
       <button id="header-cloud-pill" type="button" class="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-medium border border-white/10 bg-white/5 hover:bg-white/10 transition shrink-0">
         <span id="cloud-status-dot" class="w-2 h-2 rounded-full bg-amber-400"></span>
         <span id="cloud-status-text" class="text-zinc-300">Local Preview</span>
       </button>
+      </div>
     </div>
   </header>
 
@@ -1188,11 +1218,11 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
 
       // ===================== SUPABASE CLOUD STORAGE LAYER =====================
       function sbHeaders(extra = {}) {
-        return {
-          apikey: state.sbConfig.key,
-          Authorization: `Bearer ${state.sbConfig.key}`,
-          ...extra
-        };
+        const key = String(state.sbConfig.key || '').trim();
+        const headers = { apikey: key };
+        // Legacy anon keys are JWTs (eyJ...); new sb_publishable_... keys must go in apikey only
+        if (key.startsWith('eyJ')) headers.Authorization = `Bearer ${key}`;
+        return { ...headers, ...extra };
       }
 
       async function fetchReceiptsFromSupabase() {
@@ -1843,6 +1873,65 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
       }
 
       window.addEventListener('DOMContentLoaded', init);
+    })();
+  </script>
+
+  <script>
+    // ===== PWA: service worker + auto-reload on update =====
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        var hadController = !!navigator.serviceWorker.controller;
+        var reloading = false;
+        navigator.serviceWorker.addEventListener('controllerchange', function () {
+          if (!hadController || reloading) return; // skip the very first install
+          reloading = true;
+          window.location.reload();
+        });
+        navigator.serviceWorker.register('./sw.js').then(function (reg) {
+          reg.update();
+          document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible') reg.update();
+          });
+        }).catch(function (e) { console.warn('SW registration failed', e); });
+      });
+    }
+
+    // ===== PWA: Install App button =====
+    (function () {
+      var wrap = document.getElementById('install-wrap');
+      var btn = document.getElementById('install-btn');
+      var dismissBtn = document.getElementById('install-dismiss');
+      var tip = document.getElementById('ios-tip');
+      if (!wrap || !btn) return;
+      var standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+      if (standalone) return;
+      var ua = navigator.userAgent;
+      var isIOS = /iphone|ipad|ipod/i.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+      var isSafari = /safari/i.test(ua) && !/crios|fxios|edgios|opios/i.test(ua);
+      var deferred = null, tipTimer = null;
+      function isDismissed() { try { return localStorage.getItem('gm_install_dismissed') === '1'; } catch (e) { return false; } }
+      function show() { if (!isDismissed()) wrap.classList.add('show'); }
+      function hide() { wrap.classList.remove('show'); tip.style.display = 'none'; }
+
+      window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); deferred = e; show(); });
+      window.addEventListener('appinstalled', function () { deferred = null; hide(); });
+      if (isIOS && isSafari) show();
+
+      btn.addEventListener('click', function () {
+        if (deferred) {
+          deferred.prompt();
+          deferred.userChoice.finally(function () { deferred = null; hide(); });
+        } else if (isIOS) {
+          tip.style.display = 'block';
+          clearTimeout(tipTimer);
+          tipTimer = setTimeout(function () { tip.style.display = 'none'; }, 5000);
+        }
+      });
+      dismissBtn.addEventListener('click', function () {
+        try { localStorage.setItem('gm_install_dismissed', '1'); } catch (e) {}
+        hide();
+      });
+      if (window.lucide) window.lucide.createIcons();
     })();
   </script>
 </body>
