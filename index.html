@@ -664,6 +664,22 @@
             </button>
           </div>
         </form>
+
+        <!-- One-time client setup: share a link or code so the client never types keys -->
+        <div class="mt-5 pt-5 border-t border-white/10 space-y-3">
+          <div>
+            <h3 class="text-sm font-semibold text-white">Client Setup Link</h3>
+            <p class="text-xs text-zinc-400 mt-0.5">Once connected here, copy a link or code and send it privately. Opening the link (or pasting the code) connects another device instantly.</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-2.5">
+            <button id="btn-copy-setup-link" type="button" class="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-[#b89b5e]/40 text-[#d6bc82] text-sm font-medium transition">Copy Setup Link</button>
+            <button id="btn-copy-setup-code" type="button" class="px-4 py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 text-sm font-medium transition">Copy Setup Code (iPhone)</button>
+          </div>
+          <div class="flex flex-col sm:flex-row gap-2.5">
+            <input id="setup-code-input" type="text" autocomplete="off" placeholder="Paste setup code or link here" class="flex-1 rounded-xl bg-black/50 border border-white/15 px-3.5 py-2.5 text-sm text-white placeholder-zinc-500 focus:outline-none focus:border-[#b89b5e]" />
+            <button id="btn-apply-setup-code" type="button" class="px-4 py-2.5 rounded-xl bg-[#b89b5e] hover:bg-[#c9ad70] text-black font-semibold text-sm transition">Apply Code</button>
+          </div>
+        </div>
       </div>
 
       <!-- One-Time SQL + Storage Bucket Setup -->
@@ -1216,6 +1232,39 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
           : 'PDF downloaded & WhatsApp chat opened!');
       }
 
+      // ===================== ONE-TIME CLIENT SETUP (link / code) =====================
+      function encodeSetupCode(cfg) {
+        return btoa(JSON.stringify({ u: cfg.url, k: cfg.key }))
+          .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+      function decodeSetupCode(raw) {
+        try {
+          let code = String(raw || '').trim();
+          const i = code.indexOf('setup=');
+          if (i !== -1) code = code.slice(i + 6);
+          code = code.replace(/[^A-Za-z0-9_-]/g, '');
+          if (!code) return null;
+          code = code.replace(/-/g, '+').replace(/_/g, '/');
+          while (code.length % 4) code += '=';
+          const o = JSON.parse(atob(code));
+          const url = String(o.u || '').trim();
+          const key = String(o.k || '').trim();
+          if (!/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i.test(url) || !key) return null;
+          return { url: url.replace(/\/+$/, ''), key };
+        } catch (e) { return null; }
+      }
+      // Reads #setup=... from the address bar, saves it, and removes it from the URL
+      function applySetupFromHash() {
+        if (!/^#setup=/.test(window.location.hash)) return null;
+        const cfg = decodeSetupCode(window.location.hash);
+        try { history.replaceState(null, '', window.location.pathname + window.location.search); } catch (e) {}
+        if (cfg) { safeSet(SB_CONFIG_KEY, cfg); }
+        return cfg;
+      }
+      function buildSetupLink(cfg) {
+        return window.location.origin + window.location.pathname + '#setup=' + encodeSetupCode(cfg);
+      }
+
       // ===================== SUPABASE CLOUD STORAGE LAYER =====================
       function sbHeaders(extra = {}) {
         const key = String(state.sbConfig.key || '').trim();
@@ -1708,8 +1757,10 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
         state.receipts = Array.isArray(saved) && saved.length ? saved : [...DEFAULT_SEED];
 
         // Load Supabase config if previously saved
-        const sb = safeGet(SB_CONFIG_KEY, { url: '', key: '' });
+        const setupCfg = applySetupFromHash();
+        const sb = setupCfg || safeGet(SB_CONFIG_KEY, { url: '', key: '' });
         state.sbConfig = sb;
+        if (setupCfg) setTimeout(() => showToast('Cloud setup applied. Connecting...'), 300);
         if (sb.url) document.getElementById('sb-url').value = sb.url;
         if (sb.key) document.getElementById('sb-key').value = sb.key;
 
@@ -1851,6 +1902,36 @@ CREATE POLICY "Allow receipt PDF uploads" ON storage.objects
           document.getElementById('sb-key').value = '';
           updateCloudStatusUI();
           showToast('Disconnected from Supabase.');
+        });
+
+        function currentSbCfg() {
+          const url = (state.sbConfig.url || document.getElementById('sb-url').value || '').trim();
+          const key = (state.sbConfig.key || document.getElementById('sb-key').value || '').trim();
+          return url && key ? { url, key } : null;
+        }
+        document.getElementById('btn-copy-setup-link').addEventListener('click', async () => {
+          const cfg = currentSbCfg();
+          if (!cfg) { showToast('Connect to Supabase first.'); return; }
+          await copyText(buildSetupLink(cfg));
+          showToast('Setup link copied. Send it privately.');
+        });
+        document.getElementById('btn-copy-setup-code').addEventListener('click', async () => {
+          const cfg = currentSbCfg();
+          if (!cfg) { showToast('Connect to Supabase first.'); return; }
+          await copyText(encodeSetupCode(cfg));
+          showToast('Setup code copied. Send it privately.');
+        });
+        document.getElementById('btn-apply-setup-code').addEventListener('click', async () => {
+          const cfg = decodeSetupCode(document.getElementById('setup-code-input').value);
+          if (!cfg) { showToast('Invalid setup code or link.'); return; }
+          state.sbConfig = cfg;
+          safeSet(SB_CONFIG_KEY, cfg);
+          document.getElementById('sb-url').value = cfg.url;
+          document.getElementById('sb-key').value = cfg.key;
+          document.getElementById('setup-code-input').value = '';
+          showToast('Connecting to Supabase...');
+          const ok = await fetchReceiptsFromSupabase();
+          showToast(ok ? 'Connected to Supabase Cloud!' : 'Connection failed. Check the setup code.');
         });
 
         document.getElementById('btn-copy-sql').addEventListener('click', async () => {
